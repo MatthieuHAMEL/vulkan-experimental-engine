@@ -16,6 +16,13 @@ import hamfmt;
 import std;
 using namespace std;
 
+// A command line parameter will be used later to set this up (TODO)
+#ifdef NDEBUG
+constexpr bool HAM_VULKAN_USE_VALIDATION_LAYERS = true;
+#else
+constexpr bool HAM_VULKAN_USE_VALIDATION_LAYERS = true/*false*/;
+#endif
+
 export namespace Ham::Vk
 {
 class Engine
@@ -39,9 +46,27 @@ public:
 
 	void init()
   {
-    // Init the SDL and create a window
+    // 1. Init the SDL and create a window
     SDL_Init(SDL_INIT_VIDEO);
     _window = SDL_CreateWindow("HAM_VK_ENGINE", _windowExtent.width, _windowExtent.height, SDL_WINDOW_VULKAN);
+
+    // 2. Init VULKAN
+    vkb::InstanceBuilder vkBuilder;
+    auto ret = vkBuilder.set_app_name("HAMGRAPH")
+      .request_validation_layers(HAM_VULKAN_USE_VALIDATION_LAYERS)
+      .use_default_debug_messenger()
+      .require_api_version(1, 3, 0)
+      .build();
+
+    if (!ret) [[unlikely]]
+    {
+      Ham::print("(!) Could not initialize Vulkan\n");
+      return;
+    }
+    
+    Ham::print("Init Vulkan OK\n");
+    _vkInstance = ret->instance;
+    _vkLog = ret->debug_messenger;
     
     // OK
     _isInit = true;
