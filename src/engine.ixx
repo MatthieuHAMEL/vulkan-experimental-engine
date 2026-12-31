@@ -1,5 +1,6 @@
 module;
 #include <vulkan/vulkan.h>
+#include <vulkan/vk_enum_string_helper.h>
 //#include <SDL.h>
 //#include <SDL3/SDL_init.h>
 #include <SDL3/SDL.h>
@@ -16,6 +17,10 @@ import hamfmt;
 import std;
 using namespace std;
 
+
+/// NB/ for now error handling is NOT clean (some pieces of code are throwing, some are aborting, some are returning).
+//////
+
 // A command line parameter will be used later to set this up (TODO)
 #ifdef NDEBUG
 constexpr bool HAM_VULKAN_USE_VALIDATION_LAYERS = true;
@@ -25,6 +30,26 @@ constexpr bool HAM_VULKAN_USE_VALIDATION_LAYERS = true/*false*/;
 
 export namespace Ham::Vk
 {
+
+void VK_CHECK(VkResult err)
+{
+  if (err) [[unlikely]]
+  {
+    Ham::print("Detected Vulkan error: {}", string_VkResult(err));
+    abort();
+  }
+}
+
+// I associate a command pool to a command buffer...
+struct FrameData
+{
+	VkCommandPool _commandPool;
+	VkCommandBuffer _mainCommandBuffer;
+};
+
+// Double-buffering
+constexpr unsigned FRAME_OVERLAP = 2;
+
 class Engine
 {
 public:
@@ -34,13 +59,26 @@ public:
 
   // Vulkan stuff
   VkInstance _vkInstance; // Vulkan library handle
-  VkDebugUtilsMessengerEXT _vkLog;// Vulkan debug output handle
-  VkPhysicalDevice _chosenGPU;// GPU chosen as the default device
+  VkDebugUtilsMessengerEXT _vkLog; // Vulkan debug output handle
+  VkPhysicalDevice _chosenGPU; // GPU chosen as the default device
   VkDevice _vkDevice;
-  VkSurfaceKHR _vkSurface;// Vulkan window surface
+  VkSurfaceKHR _vkSurface; // Vulkan window surface
+
+  // Swapchain == bridge between the renderer and the screen
+  VkSwapchainKHR _swapchain;
+  VkFormat _swapchainImageFormat;
+  std::vector<VkImage> _swapchainImages;
+	std::vector<VkImageView> _swapchainImageViews;
+	VkExtent2D _swapchainExtent;
+
+  // Frame information
+	int _frameNumber {0};
+  FrameData _vkFrames[FRAME_OVERLAP] {};
+  VkQueue _vkGraphicsQueue;
+  uint32_t _vkGraphicsQueueFamily;
+  FrameData& get_current_frame() { return _vkFrames[_frameNumber % FRAME_OVERLAP]; };
 
   /// ...
-	int _frameNumber {0};
 	bool _isInit {false};
   bool _stopRendering {false};
 
@@ -72,7 +110,7 @@ public:
     
     // 3. Attach the vulkan instance to the SDL window to get a surface
     bool sdlRet = SDL_Vulkan_CreateSurface(_window, _vkInstance, nullptr, &_vkSurface);
-    if (!sdlRet)
+    if (!sdlRet) [[unlikely]]
     {
       Ham::print("(!) SDL_Vulkan_CreateSurface FAILED msg=<{}>\n", SDL_GetError());
       return;
@@ -97,7 +135,7 @@ public:
       .set_required_features_12(features12)
       .set_surface(_vkSurface)
       .select()
-      .value(); // ((!) throws)
+      .value(); // (!) throws
 
 
     // 5. Get a VkDevice (logical device) from the physical device.
@@ -108,6 +146,56 @@ public:
     _vkDevice = vkbDevice.device;
     _chosenGPU = physicalDevice.physical_device;
 
+
+    // 6. Init the swapchain
+    vkb::SwapchainBuilder swapchainBuilder {_chosenGPU, _vkDevice, _vkSurface};
+    _swapchainImageFormat = VK_FORMAT_B8G8R8A8_UNORM;
+
+    vkb::Swapchain vkbSwapchain = swapchainBuilder
+      //.use_default_format_selection()
+      .set_desired_format(VkSurfaceFormatKHR{.format = _swapchainImageFormat, .colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR})
+      //use vsync present mode
+      .set_desired_present_mode(VK_PRESENT_MODE_FIFO_KHR)
+      .set_desired_extent(_windowExtent.width, _windowExtent.height)
+      .add_image_usage_flags(VK_IMAGE_USAGE_TRANSFER_DST_BIT)
+      .build()
+      .value(); // (!)
+
+    _swapchainExtent = vkbSwapchain.extent;
+    //store swapchain and its related images
+    _swapchain = vkbSwapchain.swapchain;
+    _swapchainImages = vkbSwapchain.get_images().value();
+    _swapchainImageViews = vkbSwapchain.get_image_views().value();
+
+    
+    // 7. Get a VkQueue able to do graphics (from the chosen device)
+    _vkGraphicsQueue = vkbDevice.get_queue(vkb::QueueType::graphics).value();
+    _vkGraphicsQueueFamily = vkbDevice.get_queue_index(vkb::QueueType::graphics).value();
+    
+
+    // 8. Create the command structures
+    /// 8.1. One command pool for every frame buffer (double buffering == 2 command pools)
+    VkCommandPoolCreateInfo cpInfo {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+      .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+      .queueFamilyIndex = _vkGraphicsQueueFamily
+    };
+
+    for (int i = 0; i < FRAME_OVERLAP; ++i)
+    {
+      VK_CHECK(vkCreateCommandPool(_vkDevice, &cpInfo, /*callbacks*/nullptr, &_vkFrames[i]._commandPool)); // (!) aborts (TODO)
+
+      // 8.2. One command buffer associated to the command pool.
+      VkCommandBufferAllocateInfo cmdAllocInfo {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = _vkFrames[i]._commandPool,
+        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+        .commandBufferCount = 1
+      };
+      VK_CHECK(vkAllocateCommandBuffers(_vkDevice, &cmdAllocInfo, &_vkFrames[i]._mainCommandBuffer));
+    }
+
+    
     // OK
     _isInit = true;
   }
@@ -115,8 +203,28 @@ public:
 	//shuts down the engine
 	~Engine()
   {
-    if (_isInit)
+    if (_isInit) // else leak ? would we have ended the app anyways ?
+    {
+      // Make sure the gpu has stopped doing its things
+      vkDeviceWaitIdle(_vkDevice);
+      
+      for (int i = 0; i < FRAME_OVERLAP; ++i)
+        vkDestroyCommandPool(_vkDevice, _vkFrames[i]._commandPool, nullptr);
+      
+      vkDestroySwapchainKHR(_vkDevice, _swapchain, nullptr);
+      
+      // destroy swapchain resources
+      for (int i = 0; i < _swapchainImageViews.size(); ++i)
+        vkDestroyImageView(_vkDevice, _swapchainImageViews[i], nullptr);
+
+      vkDestroySurfaceKHR(_vkInstance, _vkSurface, nullptr);
+      vkDestroyDevice(_vkDevice, nullptr);
+
+      vkb::destroy_debug_utils_messenger(_vkInstance, _vkLog);
+      vkDestroyInstance(_vkInstance, nullptr);
+    
       SDL_DestroyWindow(_window);
+    }
   }
 
 	//draw loop
